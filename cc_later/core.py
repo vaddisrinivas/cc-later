@@ -114,6 +114,16 @@ class MonitorConfig(BaseModel):
     query_claude: bool = False
 
 
+class NotifyConfig(BaseModel):
+    """Desktop notifications, worded by `claude -p` (subscription login) with template fallback."""
+    use_claude: bool = True
+    model: str = "haiku"
+    use_api_key: bool = False
+    cooldown_minutes: int = Field(default=30, ge=0)
+    on_dispatch: bool = True
+    on_results: bool = True
+
+
 class Config(BaseModel):
     plan: str = "max"
     paths: PathsConfig = Field(default_factory=PathsConfig)
@@ -125,6 +135,7 @@ class Config(BaseModel):
     compact: CompactConfig = Field(default_factory=CompactConfig)
     nudge: NudgeConfig = Field(default_factory=NudgeConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
 
     @field_validator("plan")
     @classmethod
@@ -437,6 +448,14 @@ def load_config() -> Config:
             warn_budget_pct=_safe_int(raw.get("MONITOR_WARN_BUDGET_PCT", ""), 70),
             notify_enabled=_parse_bool(raw.get("MONITOR_NOTIFY_ENABLED", "true")),
             query_claude=_parse_bool(raw.get("MONITOR_QUERY_CLAUDE", "false")),
+        ),
+        notify=NotifyConfig(
+            use_claude=_parse_bool(raw.get("NOTIFY_USE_CLAUDE", "true")),
+            model=(raw.get("NOTIFY_MODEL", "") or "haiku").strip(),
+            use_api_key=_parse_bool(raw.get("NOTIFY_USE_API_KEY", "false")),
+            cooldown_minutes=_safe_int(raw.get("NOTIFY_COOLDOWN_MINUTES", ""), 30),
+            on_dispatch=_parse_bool(raw.get("NOTIFY_ON_DISPATCH", "true")),
+            on_results=_parse_bool(raw.get("NOTIFY_ON_RESULTS", "true")),
         ),
     )
 
@@ -1198,6 +1217,9 @@ def _kill_agent(pid: int | None) -> None:
         pass
 
 
+_RECONCILE_OUTCOMES: list[dict[str, Any]] = []
+
+
 def _reconcile(cfg: Config, state: State, now_utc: datetime) -> int:
     completed = 0
     for repo_key, repo_state in state.repos.items():
@@ -1238,6 +1260,7 @@ def _reconcile(cfg: Config, state: State, now_utc: datetime) -> int:
                         if not ok:
                             log_event("merge_conflict", repo=repo_key, branch=branch, section=section_name, files=[])
                     log_event("agent_abandoned", repo=repo_key, pid=pid, section=section_name, retries=retries)
+                    _RECONCILE_OUTCOMES.append({"repo": Path(repo_key).name, "section": section_name, "abandoned": True})
                 completed += 1
                 continue
 
@@ -1278,6 +1301,14 @@ def _reconcile(cfg: Config, state: State, now_utc: datetime) -> int:
                         statuses[task.id] = "SKIPPED"
                     log_event("resume_scheduled", repo=repo_key, reason=reason, entries=[t.text for t in resume])
 
+            counts: dict[str, int] = {}
+            for st in statuses.values():
+                counts[st] = counts.get(st, 0) + 1
+            _RECONCILE_OUTCOMES.append({
+                "repo": Path(repo_key).name, "section": section_name, "counts": counts,
+                "merge_conflict": any(v == "NEEDS_HUMAN" for v in statuses.values()) and bool(branch),
+                "limit_hit": reason or None,
+            })
             done_ids = {task_id for task_id, status in statuses.items() if status == "DONE"}
             if done_ids:
                 later_path = Path(repo_key) / cfg.later.path
@@ -1372,9 +1403,12 @@ def run_handler(stdin_text: str | None = None) -> int:
     now_utc = pendulum.now("UTC")
     now_local = now_utc.astimezone()
     state = load_state()
+    _RECONCILE_OUTCOMES.clear()
     completed = _reconcile(cfg, state, now_utc)
     if completed:
         log_event("reconcile", completed=completed)
+        if cfg.notify.on_results and _RECONCILE_OUTCOMES:
+            _notify_results(cfg, list(_RECONCILE_OUTCOMES), now_utc)
 
     watch_paths = resolve_watch_paths(cfg, payload.get("cwd"))
     previous_hook = _parse_iso(state.last_hook_ts)
@@ -1549,8 +1583,40 @@ def run_handler(stdin_text: str | None = None) -> int:
             repo_state.dispatch_ts = now_utc.isoformat()
 
     save_state(state)
+    if dispatched and cfg.notify.on_dispatch:
+        left = f", {window_state.remaining_minutes}m left in window" if window_state else ""
+        _send_notification(
+            cfg, "dispatch", f"Started {dispatched} LATER agent(s){left}.",
+            {"event": "dispatched", "agents": dispatched,
+             "window_remaining_minutes": window_state.remaining_minutes if window_state else None,
+             "window_used_pct": window_state.used_pct if window_state else None,
+             "repos": sorted({Path(k).name for k, r in state.repos.items() if r.in_flight})},
+            subtitle="Dispatching",
+        )
     print(f"[cc-later] dispatched {dispatched} agent(s)" if dispatched else "[cc-later] no eligible LATER entries")
     return 0
+
+
+def _notify_results(cfg: Config, outcomes: list[dict[str, Any]], now_utc: datetime) -> None:
+    total: dict[str, int] = {}
+    for o in outcomes:
+        for k, v in (o.get("counts") or {}).items():
+            total[k] = total.get(k, 0) + v
+    needs = [o for o in outcomes if o.get("merge_conflict") or o.get("abandoned") or (o.get("counts") or {}).get("NEEDS_HUMAN")]
+    parts = [f"{total.get('DONE', 0)} done"]
+    if total.get("FAILED"):
+        parts.append(f"{total['FAILED']} failed")
+    if needs:
+        parts.append(f"{len(needs)} need you")
+    if total.get("SKIPPED"):
+        parts.append(f"{total['SKIPPED']} resume next window")
+    repos = sorted({o["repo"] for o in outcomes})
+    fallback = f"{len(outcomes)} agent(s) finished in {', '.join(repos)[:40]}: " + ", ".join(parts)
+    _send_notification(
+        cfg, f"results-{now_utc.strftime('%Y%m%d%H%M%S')}", fallback,
+        {"event": "agents_finished", "outcomes": outcomes, "totals": total},
+        subtitle="Needs review" if needs else "Agents finished", cooldown_minutes=0,
+    )
 
 
 def build_status(cwd_hint: str | None = None) -> str:
@@ -1923,6 +1989,22 @@ def _sanitize_osascript(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _send_notification(cfg: "Config", key: str, fallback: str, facts: dict, *, subtitle: str = "", cooldown_minutes: int | None = None) -> None:
+    """Fire-and-forget notification; worded by `claude -p` when enabled. Never raises."""
+    if not cfg.monitor.notify_enabled:
+        return
+    try:
+        from cc_later import notify as _notify
+        _notify.send(
+            "cc-later", "cc-later", fallback, state_dir=app_dir(), key=key, facts=facts,
+            cooldown_minutes=cfg.notify.cooldown_minutes if cooldown_minutes is None else cooldown_minutes,
+            use_claude=cfg.notify.use_claude, model=cfg.notify.model,
+            use_api_key=cfg.notify.use_api_key, subtitle=subtitle,
+        )
+    except Exception:
+        pass
+
+
 def _notify_macos(title: str, message: str) -> None:
     """Send macOS notification via osascript."""
     try:
@@ -2177,7 +2259,15 @@ def run_monitor(cwd_hint: str | None = None, notify: bool = True) -> MonitorSnap
         if agents_stale > 0:
             warnings.append(f"{agents_stale} stale agent(s)")
         if warnings:
-            _notify_macos("cc-later", " | ".join(warnings))
+            _send_notification(
+                cfg, "monitor-" + "-".join(sorted(w.split(":")[0].split()[-1].lower() for w in warnings)),
+                " | ".join(warnings),
+                {"event": "monitor_warning", "warnings": warnings,
+                 "window_remaining_minutes": window_state.remaining_minutes if window_state else None,
+                 "window_used_pct": window_state.used_pct if window_state else None,
+                 "weekly_used_pct": round(budget.pct_used * 100, 1), "stale_agents": agents_stale},
+                subtitle="Heads up",
+            )
 
     return snap
 

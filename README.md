@@ -182,6 +182,13 @@ The auto-resume gate is evaluated separately and can trigger even when the mode 
 
 ---
 
+## Notifications
+
+cc-later notifies when it **starts agents**, when **agents finish** (done / failed / need you / resume next window), and on
+**monitor warnings** (window ending, weekly budget, stale agents). The text is written by `claude -p --model haiku`
+(no tools, no plugins, no saved session, subscription login) from the event's facts; if that fails it uses a template and
+retries Claude after 1h. History: `~/.cc-later/notifications.jsonl`. Settings: `NOTIFY_*` in `config.env`.
+
 ## Exact window timing (status line)
 
 Claude Code passes the official `rate_limits` (5h and 7d `used_percentage` + `resets_at`) to the status line command.

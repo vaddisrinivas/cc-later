@@ -419,7 +419,7 @@ class RunMonitorTests(unittest.TestCase):
                  patch.object(core, "state_path", return_value=state_path_val), \
                  patch.object(core, "resolve_watch_paths", return_value=[td_path]), \
                  patch.object(core, "resolve_jsonl_roots", return_value=[]), \
-                 patch.object(core, "_notify_macos") as mock_notify:
+                 patch.object(core, "_send_notification") as mock_notify:
                 # window=None (no data), budget=0% — both below thresholds
                 core.run_monitor(notify=True)
                 mock_notify.assert_not_called()
