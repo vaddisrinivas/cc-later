@@ -14,6 +14,7 @@ Python 3.10+ with [uv](https://docs.astral.sh/uv/) for dependency management. De
 - [LATER.md format](#latermd-format)
 - [Capture shortcut](#capture-shortcut)
 - [Dispatch modes](#dispatch-modes)
+- [Exact window timing (status line)](#exact-window-timing-status-line)
 - [Parallel agents and worktrees](#parallel-agents-and-worktrees)
 - [Auto-resume](#auto-resume)
 - [Nudge (stuck agent detection)](#nudge-stuck-agent-detection)
@@ -180,6 +181,20 @@ All gates fire in order. The first failure skips the cycle.
 The auto-resume gate is evaluated separately and can trigger even when the mode gate is closed.
 
 ---
+
+## Exact window timing (status line)
+
+Claude Code passes the official `rate_limits` (5h and 7d `used_percentage` + `resets_at`) to the status line command.
+`scripts/statusline.py` (stdlib only) saves them to `~/.cc-later/rate_limits.json` and prints `5h 42% (0h24m left) · 7d 13%`.
+cc-later then uses the **exact reset time** instead of estimating the window from JSONL gaps, uses the official 7-day % for the budget gate,
+and skips dispatch when the window is already spent (`WINDOW_SKIP_IF_USED_PCT`, default 98).
+
+```json
+// ~/.claude/settings.json
+"statusLine": {"type": "command", "command": "python3 /path/to/cc-later/scripts/statusline.py"}
+```
+
+Already have a status line? Set `CC_LATER_STATUSLINE_CHAIN="<your command>"` and both are shown. Without the status line, cc-later falls back to the JSONL estimate.
 
 ## Parallel agents and worktrees
 

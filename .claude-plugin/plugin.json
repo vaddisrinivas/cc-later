@@ -1,11 +1,14 @@
 {
   "name": "cc-later",
-  "version": "4.3.0",
+  "version": "4.4.0",
   "description": "Run LATER.md tasks automatically near window end, with limit-aware auto-resume.",
   "author": {
     "name": "vaddisrinivas",
     "url": "https://github.com/vaddisrinivas"
   },
   "commands": "./commands/",
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "engines": {
+    "claude-code": ">=2.1.300"
+  }
 }

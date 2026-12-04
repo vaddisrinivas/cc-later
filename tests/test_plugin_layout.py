@@ -89,8 +89,9 @@ class PluginLayoutTests(unittest.TestCase):
         for group in stop_hooks:
             for hook in group.get("hooks", []):
                 timeout = hook.get("timeout", 0)
-                self.assertGreaterEqual(timeout, 15000,
-                                        f"Stop hook timeout {timeout}ms is too low")
+                # Claude Code hook timeouts are in seconds.
+                self.assertGreaterEqual(timeout, 15, f"Stop hook timeout {timeout}s is too low")
+                self.assertLess(timeout, 600, f"Stop hook timeout {timeout} looks like milliseconds")
 
     def test_capture_hook_matches_for_later_pattern(self):
         """UserPromptSubmit hook matcher must cover the 'for later:' pattern."""

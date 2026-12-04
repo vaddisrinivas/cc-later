@@ -82,6 +82,7 @@ class WindowConfig(BaseModel):
     duration_minutes: int = Field(default=DEFAULT_WINDOW_MINUTES, gt=0)
     trigger_at_minutes_remaining: int = 30
     idle_grace_period_minutes: int = 10
+    skip_if_used_pct: int = Field(default=98, ge=1, le=101)
     fallback_dispatch_hours: list[str] = []
     jsonl_paths: list[str] = []
 
@@ -185,6 +186,9 @@ class WindowState:
     total_output_tokens: int
     burn_rate_tpm: int = 0
     projected_exhaustion_minutes: int | None = None
+    used_pct: float | None = None  # official 5h usage % from Claude Code, if known
+    resets_at: str | None = None  # official 5h window reset (UTC ISO), if known
+    source: str = "jsonl"  # "official" when derived from Claude Code rate_limits
 
 
 @dataclass
@@ -226,6 +230,68 @@ def config_path() -> Path:
 
 def state_path() -> Path:
     return app_dir() / "state.json"
+
+
+def rate_limits_path() -> Path:
+    return app_dir() / "rate_limits.json"
+
+
+def _parse_reset(raw: Any) -> datetime | None:
+    """resets_at may be epoch seconds/ms or an ISO string."""
+    if isinstance(raw, (int, float)) and raw > 0:
+        secs = raw / 1000 if raw > 1e11 else raw
+        try:
+            return datetime.fromtimestamp(secs, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return _parse_reset(int(raw.strip()))
+    return _parse_iso(raw)
+
+
+def save_rate_limits(rate_limits: Any, now_utc: datetime | None = None) -> bool:
+    """Persist Claude Code's official `rate_limits` object (from statusline or hook stdin)."""
+    if not isinstance(rate_limits, dict) or not rate_limits:
+        return False
+    now_utc = now_utc or datetime.now(timezone.utc)
+    out: dict[str, Any] = {"captured_at": now_utc.isoformat()}
+    for key in ("five_hour", "seven_day"):
+        win = rate_limits.get(key)
+        if not isinstance(win, dict):
+            continue
+        reset = _parse_reset(win.get("resets_at"))
+        pct = win.get("used_percentage")
+        out[key] = {
+            "used_percentage": float(pct) if isinstance(pct, (int, float)) else None,
+            "resets_at": reset.isoformat() if reset else None,
+        }
+    if len(out) == 1:
+        return False
+    path = rate_limits_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out))
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
+def load_rate_limits(now_utc: datetime, key: str = "five_hour") -> tuple[datetime, float | None] | None:
+    """Return (resets_at, used_pct) for a window if a still-valid official reading exists."""
+    try:
+        data = json.loads(rate_limits_path().read_text())
+    except (OSError, ValueError):
+        return None
+    win = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(win, dict):
+        return None
+    reset = _parse_iso(win.get("resets_at"))
+    if reset is None or reset <= now_utc:
+        return None  # window already rolled over; reading is stale
+    pct = win.get("used_percentage")
+    return reset, (float(pct) if isinstance(pct, (int, float)) else None)
 
 
 def _flock(name: str) -> FileLock:
@@ -348,6 +414,7 @@ def load_config() -> Config:
             duration_minutes=duration,
             trigger_at_minutes_remaining=_safe_int(raw.get("WINDOW_TRIGGER_AT_MINUTES_REMAINING", ""), 30),
             idle_grace_period_minutes=_safe_int(raw.get("WINDOW_IDLE_GRACE_PERIOD_MINUTES", ""), 10),
+            skip_if_used_pct=_safe_int(raw.get("WINDOW_SKIP_IF_USED_PCT", ""), 98),
             fallback_dispatch_hours=_parse_list(raw.get("WINDOW_FALLBACK_DISPATCH_HOURS", "")),
             jsonl_paths=_parse_list(raw.get("WINDOW_JSONL_PATHS", "")),
         ),
@@ -673,9 +740,28 @@ def _jsonl_files(root: Path, recursive: bool = False) -> list[Path]:
 
 def compute_window_state(roots: list[Path], now_utc: datetime, session_id: str | None = None, session_gap_minutes: int = 30, window_duration: int = DEFAULT_WINDOW_MINUTES, window_start_hint: datetime | None = None) -> WindowState | None:
     try:
-        return _compute_window_state_inner(roots, now_utc, session_id, session_gap_minutes, window_duration, window_start_hint)
+        state = _compute_window_state_inner(roots, now_utc, session_id, session_gap_minutes, window_duration, window_start_hint)
     except Exception:
-        return None
+        state = None
+    return _apply_official_window(state, now_utc, window_duration)
+
+
+def _apply_official_window(state: WindowState | None, now_utc: datetime, window_duration: int) -> WindowState | None:
+    """Override JSONL-estimated timing with Claude Code's exact reset time when available."""
+    official = load_rate_limits(now_utc, "five_hour")
+    if official is None:
+        return state
+    reset, pct = official
+    remaining = max(0, int((reset - now_utc).total_seconds() // 60))
+    elapsed = max(0, window_duration - remaining)
+    if state is None:
+        state = WindowState(elapsed_minutes=elapsed, remaining_minutes=remaining, total_input_tokens=0, total_output_tokens=0)
+    state.elapsed_minutes = elapsed
+    state.remaining_minutes = remaining
+    state.used_pct = pct
+    state.resets_at = reset.isoformat()
+    state.source = "official"
+    return state
 
 
 def _compute_window_state_inner(roots: list[Path], now_utc: datetime, session_id: str | None = None, session_gap_minutes: int = 30, window_duration: int = DEFAULT_WINDOW_MINUTES, window_start_hint: datetime | None = None) -> WindowState | None:
@@ -770,9 +856,13 @@ def _compute_window_state_inner(roots: list[Path], now_utc: datetime, session_id
 
 def compute_budget_state(roots: list[Path], now_utc: datetime, weekly_budget: int) -> BudgetState:
     try:
-        return _compute_budget_state_inner(roots, now_utc, weekly_budget)
+        state = _compute_budget_state_inner(roots, now_utc, weekly_budget)
     except Exception:
-        return BudgetState(used_tokens=0, pct_used=0.0)
+        state = BudgetState(used_tokens=0, pct_used=0.0)
+    official = load_rate_limits(now_utc, "seven_day")
+    if official is not None and official[1] is not None:
+        state.pct_used = official[1] / 100  # exact weekly usage from Claude Code
+    return state
 
 
 def _compute_budget_state_inner(roots: list[Path], now_utc: datetime, weekly_budget: int) -> BudgetState:
@@ -909,7 +999,11 @@ def _mode_gate_open(cfg: Config, now_local: datetime, window_state: WindowState 
         return True
     if cfg.window.dispatch_mode == "time_based":
         return _in_time_windows(now_local, cfg.window.fallback_dispatch_hours)
-    return bool(window_state and window_state.remaining_minutes <= cfg.window.trigger_at_minutes_remaining)
+    if not window_state:
+        return False
+    if window_state.used_pct is not None and window_state.used_pct >= cfg.window.skip_if_used_pct:
+        return False  # window quota already spent; nothing left to use
+    return window_state.remaining_minutes <= cfg.window.trigger_at_minutes_remaining
 
 
 def _auto_resume_gate_open(cfg: Config, watch_paths: list[Path], state: State, window_state: WindowState | None) -> bool:
@@ -1273,6 +1367,8 @@ def run_handler(stdin_text: str | None = None) -> int:
         return 0
 
     payload = _read_hook_payload(stdin_text)
+    if isinstance(payload, dict) and payload.get("rate_limits"):
+        save_rate_limits(payload.get("rate_limits"))  # newer Claude Code passes it to hooks too
     now_utc = pendulum.now("UTC")
     now_local = now_utc.astimezone()
     state = load_state()
@@ -1485,6 +1581,11 @@ def build_status(cwd_hint: str | None = None) -> str:
     else:
         end_local = (now_utc + timedelta(minutes=window_state.remaining_minutes)).astimezone()
         lines.append(f"  Elapsed/Remaining: {window_state.elapsed_minutes}m / {window_state.remaining_minutes}m")
+        if window_state.source == "official":
+            pct = f", {window_state.used_pct:.0f}% used" if window_state.used_pct is not None else ""
+            lines.append(f"  Source: Claude Code rate_limits (exact reset {window_state.resets_at}{pct})")
+        else:
+            lines.append("  Source: JSONL estimate (enable scripts/statusline.py for exact reset)")
         lines.append(f"  Tokens: {window_state.total_input_tokens:,} in / {window_state.total_output_tokens:,} out")
         if window_state.burn_rate_tpm > 0:
             lines.append(f"  Burn rate: {window_state.burn_rate_tpm:,} tokens/min")

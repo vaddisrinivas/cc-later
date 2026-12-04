@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cc-later"
-version = "4.3.0"
+version = "4.4.0"
 description = "Run LATER.md tasks automatically near Claude Code window end"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,3 +41,6 @@ packages = ["cc_later"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v --tb=short"
+
+[tool.uv]
+default-groups = ["test"]
